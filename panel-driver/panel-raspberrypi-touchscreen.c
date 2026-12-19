@@ -41,19 +41,29 @@
  * device with a drm_panel.
  *
  * Modified for the Fysetc 5" clone on BTT Pi2/CB2: panel timing, burst video
- * mode, and an on/off backlight device (the clone's MCU only switches the
- * backlight: REG_PWM 0x00 is off, 0xff is on, other values are ignored).
+ * mode, and a backlight device with software dimming. The clone's MCU only
+ * switches the backlight (REG_PWM 0x00 is off, 0xff is on, every other value
+ * is ignored), so brightness levels are made by switching it on and off once
+ * per period from a kernel thread.
  */
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/hrtimer.h>
 #include <linux/i2c.h>
+#include <linux/kthread.h>
+#include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/minmax.h>
 #include <linux/media-bus-format.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
 #include <linux/pm.h>
+#include <linux/sched.h>
 
 #include <drm/drm_crtc.h>
 #include <drm/drm_device.h>
@@ -66,6 +76,20 @@
 #ifndef FYSETC_VERSION
 #define FYSETC_VERSION "unpackaged"
 #endif
+
+/* Brightness in percent; RPI_BL_MAX is steady on, 0 is off. */
+#define RPI_BL_MAX		100
+#define RPI_BL_NAME		"fysetc-backlight"
+
+static unsigned int pwm_period_us = 5000;
+module_param(pwm_period_us, uint, 0644);
+MODULE_PARM_DESC(pwm_period_us,
+		 "Backlight dimming period in us, 2000..20000 (default 5000 = 200 Hz)");
+
+static unsigned int pwm_min_us = 500;
+module_param(pwm_min_us, uint, 0644);
+MODULE_PARM_DESC(pwm_min_us,
+		 "Shortest backlight on or off time per period in us, 500..2000 (default 500)");
 
 /* I2C registers of the Atmel microcontroller. */
 enum REG_ADDR {
@@ -203,6 +227,15 @@ struct rpi_touchscreen {
 	struct mipi_dsi_device *dsi;
 	struct i2c_client *i2c;
 	struct backlight_device *backlight;
+
+	/*
+	 * Software dimming. bl_lock serialises REG_PWM writes and protects
+	 * bl_percent: 1..99 while bl_task switches the backlight, 0 while the
+	 * backlight is steady on or off.
+	 */
+	struct mutex bl_lock;
+	struct task_struct *bl_task;
+	unsigned int bl_percent;
 };
 
 static const struct drm_display_mode rpi_touchscreen_modes[] = {
@@ -236,14 +269,31 @@ static int rpi_touchscreen_i2c_read(struct rpi_touchscreen *ts, u8 reg)
 	return i2c_smbus_read_byte_data(ts->i2c, reg);
 }
 
-static void rpi_touchscreen_i2c_write(struct rpi_touchscreen *ts,
-				      u8 reg, u8 val)
-{
-	int ret;
+/*
+ * The panel MCU does not acknowledge every write, in particular one that
+ * closely follows another access (the touch poller reads the same MCU at
+ * 0x38). A lost backlight or power write leaves the screen dark, so writes
+ * are retried, as the kernel's rpi-panel-attiny-regulator driver does.
+ */
+#define RPI_I2C_WRITE_TRIES 10
 
-	ret = i2c_smbus_write_byte_data(ts->i2c, reg, val);
+static int rpi_touchscreen_i2c_write(struct rpi_touchscreen *ts,
+				     u8 reg, u8 val)
+{
+	int ret, i;
+
+	for (i = 0; i < RPI_I2C_WRITE_TRIES; i++) {
+		ret = i2c_smbus_write_byte_data(ts->i2c, reg, val);
+		/* A timeout means a hung bus: retrying only blocks longer. */
+		if (!ret || ret == -ETIMEDOUT)
+			break;
+		usleep_range(1000, 2000);
+	}
 	if (ret)
-		dev_err(&ts->i2c->dev, "I2C write failed: %d\n", ret);
+		dev_err(&ts->i2c->dev, "I2C write 0x%02x to 0x%02x failed: %d\n",
+			val, reg, ret);
+
+	return ret;
 }
 
 static int rpi_touchscreen_write(struct rpi_touchscreen *ts, u16 reg, u32 val)
@@ -371,12 +421,155 @@ static int rpi_touchscreen_get_modes(struct drm_panel *panel,
 	return num;
 }
 
+/*
+ * Period, on-time and shortest phase for a brightness in percent, from the
+ * module parameters.
+ */
+static void rpi_touchscreen_bl_timing(unsigned int percent, u64 *period_ns,
+				      u64 *on_ns, u64 *shortest_ns)
+{
+	u64 period = clamp(READ_ONCE(pwm_period_us), 2000U, 20000U);
+	u64 shortest = clamp(READ_ONCE(pwm_min_us), 500U, 2000U);
+	u64 on = div_u64(period * percent, 100);
+
+	/*
+	 * A write takes about 0.4 ms on the 100 kHz bus, so neither phase can
+	 * be shorter than that: very low and very high levels are limited.
+	 */
+	shortest = min(shortest, period / 4);
+	on = clamp(on, shortest, period - shortest);
+
+	*period_ns = period * NSEC_PER_USEC;
+	*on_ns = on * NSEC_PER_USEC;
+	*shortest_ns = shortest * NSEC_PER_USEC;
+}
+
+/* Sleep until an absolute time, or until the thread is asked to stop. */
+static void rpi_touchscreen_bl_sleep_until(ktime_t t)
+{
+	for (;;) {
+		set_current_state(TASK_IDLE);
+		if (kthread_should_stop())
+			break;
+		if (!schedule_hrtimeout_range(&t, 0, HRTIMER_MODE_ABS))
+			break;
+	}
+	__set_current_state(TASK_RUNNING);
+}
+
+/*
+ * One switching edge. At most one immediate retry, and none after a timeout
+ * (hung bus): a late edge is worse than a lost one.
+ */
+static int rpi_touchscreen_bl_edge(struct rpi_touchscreen *ts, u8 val)
+{
+	int ret = 0;
+
+	mutex_lock(&ts->bl_lock);
+	/* Not once a steady level was set: its write has to stay the last one. */
+	if (ts->bl_percent && !kthread_should_stop()) {
+		ret = i2c_smbus_write_byte_data(ts->i2c, REG_PWM, val);
+		if (ret && ret != -ETIMEDOUT)
+			ret = i2c_smbus_write_byte_data(ts->i2c, REG_PWM, val);
+	}
+	mutex_unlock(&ts->bl_lock);
+
+	if (ret)
+		dev_warn_ratelimited(&ts->i2c->dev,
+				     "backlight switching write failed: %d\n", ret);
+
+	return ret;
+}
+
+/* Pause between the end of the on write and the start of the off write. */
+#define RPI_BL_WRITE_GAP_NS	(150 * NSEC_PER_USEC)
+
+static int rpi_touchscreen_bl_thread(void *data)
+{
+	struct rpi_touchscreen *ts = data;
+	ktime_t next = ktime_get();
+
+	/*
+	 * Edge timing decides the brightness, so run ahead of normal tasks.
+	 * The thread sleeps between the edges and during the transfers.
+	 */
+	sched_set_fifo_low(current);
+
+	while (!kthread_should_stop()) {
+		unsigned int percent = READ_ONCE(ts->bl_percent);
+		u64 period_ns, on_ns, shortest_ns;
+		ktime_t now, off;
+		int ret;
+
+		if (!percent) {
+			/* Steady on or off: wait for a dimmed level. */
+			set_current_state(TASK_IDLE);
+			if (!READ_ONCE(ts->bl_percent) && !kthread_should_stop())
+				schedule();
+			__set_current_state(TASK_RUNNING);
+			next = ktime_get();
+			continue;
+		}
+
+		rpi_touchscreen_bl_timing(percent, &period_ns, &on_ns,
+					  &shortest_ns);
+
+		/*
+		 * Late (bus busy with the touch poller, or hung): move the
+		 * whole cycle instead of shortening it or catching up.
+		 */
+		rpi_touchscreen_bl_sleep_until(next);
+		now = ktime_get();
+		if (ktime_after(now, ktime_add_ns(next, shortest_ns / 2)))
+			next = now;
+
+		ret = rpi_touchscreen_bl_edge(ts, 0xff);
+		if (ret != -ETIMEDOUT) {
+			off = ktime_add_ns(ktime_get(), RPI_BL_WRITE_GAP_NS);
+			if (ktime_before(off, ktime_add_ns(next, on_ns)))
+				off = ktime_add_ns(next, on_ns);
+			rpi_touchscreen_bl_sleep_until(off);
+			ret = rpi_touchscreen_bl_edge(ts, 0x00);
+		}
+		next = ktime_add_ns(next, period_ns);
+
+		/* Hung bus: do not occupy it and bl_lock with timed-out writes. */
+		if (ret == -ETIMEDOUT)
+			rpi_touchscreen_bl_sleep_until(ktime_add_ms(ktime_get(),
+								    MSEC_PER_SEC));
+	}
+
+	return 0;
+}
+
+static void rpi_touchscreen_bl_stop(void *data)
+{
+	struct rpi_touchscreen *ts = data;
+
+	kthread_stop(ts->bl_task);
+
+	/* A dimmed backlight may have stopped in its off phase. */
+	if (ts->bl_percent)
+		rpi_touchscreen_i2c_write(ts, REG_PWM, 0xff);
+}
+
 static int rpi_touchscreen_bl_update_status(struct backlight_device *bl)
 {
 	struct rpi_touchscreen *ts = bl_get_data(bl);
+	unsigned int level = backlight_get_brightness(bl);
+	bool dimmed = level > 0 && level < RPI_BL_MAX;
+	int ret = 0;
 
-	return i2c_smbus_write_byte_data(ts->i2c, REG_PWM,
-					 backlight_get_brightness(bl) ? 0xff : 0);
+	mutex_lock(&ts->bl_lock);
+	WRITE_ONCE(ts->bl_percent, dimmed ? level : 0);
+	if (!dimmed)
+		ret = rpi_touchscreen_i2c_write(ts, REG_PWM, level ? 0xff : 0);
+	mutex_unlock(&ts->bl_lock);
+
+	if (dimmed)
+		wake_up_process(ts->bl_task);
+
+	return ret;
 }
 
 static const struct backlight_ops rpi_touchscreen_bl_ops = {
@@ -399,10 +592,12 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 	struct mipi_dsi_host *host;
 	struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.max_brightness = 1,
-		.brightness = 1,
+		.max_brightness = RPI_BL_MAX,
+		.brightness = RPI_BL_MAX,
+		/* Off until the DRM core enables the panel: no dimming before. */
+		.power = BACKLIGHT_POWER_OFF,
 	};
-	int ver;
+	int ver, ret;
 	struct mipi_dsi_device_info info = {
 		.type = RPI_DSI_DRIVER_NAME,
 		.channel = 0,
@@ -461,11 +656,30 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 	of_node_put(endpoint);
 
 	/*
-	 * On/off only, see above. The DRM core switches it with the panel.
-	 * Registered after the DSI host lookup, so a deferred probe does not
-	 * create and remove the device.
+	 * The DRM core switches the backlight with the panel. Set up after the
+	 * DSI host lookup, so a deferred probe does not create and remove the
+	 * device. The dimming thread is created first: devres then stops it
+	 * after the backlight device is gone.
 	 */
-	ts->backlight = devm_backlight_device_register(dev, dev_name(dev), dev, ts,
+	mutex_init(&ts->bl_lock);
+	ts->bl_task = kthread_run(rpi_touchscreen_bl_thread, ts, "fysetc-bl");
+	if (IS_ERR(ts->bl_task)) {
+		of_node_put(info.node);
+		return dev_err_probe(dev, PTR_ERR(ts->bl_task),
+				     "failed to start backlight thread\n");
+	}
+	ret = devm_add_action_or_reset(dev, rpi_touchscreen_bl_stop, ts);
+	if (ret) {
+		of_node_put(info.node);
+		return ret;
+	}
+
+	/*
+	 * Not named after the device as up to 1.5: user space may have saved
+	 * a brightness of 1 for the old on/off device, which would be restored
+	 * here as nearly dark.
+	 */
+	ts->backlight = devm_backlight_device_register(dev, RPI_BL_NAME, dev, ts,
 						       &rpi_touchscreen_bl_ops,
 						       &props);
 	if (IS_ERR(ts->backlight)) {

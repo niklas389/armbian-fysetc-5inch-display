@@ -97,15 +97,43 @@ The printed coordinates are the panel's raw values, before `-s`/`-X`/`-Y`.
 
 ### Backlight
 
-The panel's MCU only switches the backlight: brightness levels are not
-supported by the hardware (`REG_PWM` `0x00` is off, `0xff` is on, other values
-are ignored). The panel driver therefore exposes an on/off backlight device:
+The panel's MCU only switches the backlight: `REG_PWM` `0x00` is off, `0xff`
+is on, and every other value is ignored (all 254 were tried on hardware; the
+same was found independently on a Raspberry Pi by
+[kkobold/fysetc-5inch-dsi-touch](https://github.com/kkobold/fysetc-5inch-dsi-touch)).
+FYSETC lists software brightness control as a feature
+([wiki](https://wiki.fysetc.com/docs/Raspberry-Pi-5-DSI-Touch-Screen-MIPI-LCD-V1-1))
+but documents no method.
+
+The driver therefore dims in software: for a brightness of 1 to 99 a kernel
+thread switches the backlight on and off once per period (5 ms, 200 Hz).
 
 ```sh
-ls /sys/class/backlight/                           # 2-0045
-echo 0 | sudo tee /sys/class/backlight/2-0045/brightness   # off
-echo 1 | sudo tee /sys/class/backlight/2-0045/brightness   # on
+echo 30  | sudo tee /sys/class/backlight/fysetc-backlight/brightness   # percent
+echo 100 | sudo tee /sys/class/backlight/fysetc-backlight/brightness   # steady on
+echo 0   | sudo tee /sys/class/backlight/fysetc-backlight/brightness   # off
 ```
+
+- A write to the MCU takes about 0.4 ms, so levels below about 10 % and above
+  about 90 % are limited to those values. 100 is steady on.
+- While a level of 1 to 99 is set, the driver writes to the I2C bus twice per
+  period (thread `fysetc-bl`), which raises the load average by about 0.15.
+  0 and 100 cost nothing.
+- Depending on the level, slowly moving horizontal bands can be visible,
+  because the switching is not synchronised with the panel refresh. The period
+  can be changed at runtime:
+
+  ```sh
+  echo 4206 | sudo tee /sys/module/panel_raspberrypi_touchscreen/parameters/pwm_period_us   # 2000..20000
+  ```
+
+  and permanently with `options panel-raspberrypi-touchscreen pwm_period_us=4206`
+  in `/etc/modprobe.d/fysetc.conf`. `pwm_min_us` (500..2000, default 500) is the
+  shortest on or off time per period.
+- `systemd-backlight` restores the last level at boot.
+
+`tools/bl-probe.c` is the diagnostic these findings come from (register scan,
+value sweep, switching test).
 
 Screen blanking (DPMS, e.g. the KlipperScreen screen timeout) switches the
 backlight off together with the panel and back on at wake.
@@ -185,6 +213,7 @@ touch/         ft5406_touch.c                   userspace touch poller (0x38 -> 
                ft5406-touch.service  ft5406-touch.default  modules-load.conf
 debian/        packaging (dh + dh-dkms)
 tools/         make-apt-repo.sh                 builds the signed APT repository
+               bl-probe.c                       backlight diagnostic (not packaged)
 ```
 
 ### Building the package
@@ -208,6 +237,10 @@ dpkg-buildpackage -aarm64 -b -us -uc
 
 1. Add the new version to `debian/changelog` and merge it to `main`.
 2. Push a tag `v<version>` on `main`. The tag must match the changelog version.
+
+A release candidate has the changelog version `1.6.0~rc1` and the tag
+`v1.6.0-rc1`. It becomes a GitHub pre-release and is not published in the APT
+repository; install its `.deb` by hand to test it.
 
 The `build-deb` workflow then attaches the `.deb` to a GitHub release, and the
 `apt-repo` workflow rebuilds the APT repository from the `.deb` files of all
