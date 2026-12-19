@@ -195,6 +195,68 @@ static void test_transform(void)
 	assert(x == 799 && y == 479);
 }
 
+/* a report reaches uinput as one write(), in order, and only at SYN_REPORT */
+static void test_uinput_batch(void)
+{
+	struct ft_point two[] = { { 0, 100, 200 }, { 3, 400, 50 } };
+	struct cfg c = C;
+	struct tracker t = { .next_tid = 1 };
+	struct input_event ev[UI_BATCH + 1];
+	int p[2];
+	assert(pipe(p) == 0);
+	assert(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0);
+	struct ui_out o = { .fd = p[1] };
+	c.debounce = 1;
+
+	emit_uinput(&o, EV_ABS, ABS_MT_SLOT, 0);
+	assert(read(p[0], ev, sizeof(ev)) < 0 && errno == EAGAIN);  /* nothing before SYN */
+	emit_uinput(&o, EV_SYN, SYN_REPORT, 0);
+	assert(read(p[0], ev, sizeof(ev)) == (ssize_t)(2 * sizeof(ev[0])));
+	assert(ev[0].type == EV_ABS && ev[0].code == ABS_MT_SLOT);
+	assert(ev[1].type == EV_SYN && ev[1].code == SYN_REPORT);
+
+	/* two new contacts: 2 x (slot, id, x, y) + BTN_TOUCH + ABS_X + ABS_Y + SYN */
+	assert(track(&t, &c, two, 2, emit_uinput, &o) == 1);
+	assert(read(p[0], ev, sizeof(ev)) == (ssize_t)(12 * sizeof(ev[0])));
+	assert(ev[0].code == ABS_MT_SLOT && ev[0].value == 0);
+	assert(ev[4].code == ABS_MT_SLOT && ev[4].value == 3);
+	assert(ev[11].type == EV_SYN && o.n == 0);
+
+	/* unchanged frame: nothing written */
+	assert(track(&t, &c, two, 2, emit_uinput, &o) == 0);
+	assert(read(p[0], ev, sizeof(ev)) < 0 && errno == EAGAIN);
+	close(p[0]); close(p[1]);
+}
+
+static long long ns_of(const struct timespec *t)
+{
+	return t->tv_sec * 1000000000LL + t->tv_nsec;
+}
+
+static void test_deadline(void)
+{
+	const long period = 1000000000L / 60;
+	struct timespec now, next;
+
+	/* on time: exactly one period later */
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	next = now;
+	timespec_add_ns(&next, 500000000L);
+	long long before = ns_of(&next);
+	next_deadline(&next, period);
+	assert(ns_of(&next) == before + period);
+
+	/* 300 ms late (less than the old 1 s resync limit): no burst of catch-up polls */
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	next = now;
+	next.tv_sec -= 1;
+	timespec_add_ns(&next, 700000000L);
+	next_deadline(&next, period);
+	assert(ns_of(&next) >= ns_of(&now) + period);
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	assert(ns_of(&next) <= ns_of(&now) + period);
+}
+
 int main(void)
 {
 	test_parse();
@@ -202,6 +264,8 @@ int main(void)
 	test_tap_and_hold();
 	test_alternating_ids_filtered();
 	test_transform();
+	test_uinput_batch();
+	test_deadline();
 	puts("all tests passed");
 	return 0;
 }

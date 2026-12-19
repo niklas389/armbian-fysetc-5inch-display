@@ -62,6 +62,11 @@
 
 #define RPI_DSI_DRIVER_NAME "rpi-ts-dsi"
 
+/* Set by the package build, so the loaded module can be told from the stock one. */
+#ifndef FYSETC_VERSION
+#define FYSETC_VERSION "unpackaged"
+#endif
+
 /* I2C registers of the Atmel microcontroller. */
 enum REG_ADDR {
 	REG_ID = 0x80,
@@ -252,7 +257,12 @@ static int rpi_touchscreen_write(struct rpi_touchscreen *ts, u16 reg, u32 val)
 		val >> 24,
 	};
 
-	mipi_dsi_generic_write(ts->dsi, msg, sizeof(msg));
+	ssize_t ret;
+
+	ret = mipi_dsi_generic_write(ts->dsi, msg, sizeof(msg));
+	if (ret < 0)
+		dev_err_ratelimited(&ts->i2c->dev,
+				    "DSI write to 0x%04x failed: %zd\n", reg, ret);
 
 	return 0;
 }
@@ -352,8 +362,9 @@ static int rpi_touchscreen_get_modes(struct drm_panel *panel,
 	}
 
 	connector->display_info.bpc = 8;
-	connector->display_info.width_mm = 154;
-	connector->display_info.height_mm = 86;
+	/* 5" 800x480 active area: 108.0 x 64.8 mm */
+	connector->display_info.width_mm = 108;
+	connector->display_info.height_mm = 65;
 	drm_display_info_set_bus_formats(&connector->display_info,
 					 &bus_format, 1);
 
@@ -427,15 +438,6 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 	/* Turn off at boot, so we can cleanly sequence powering on. */
 	rpi_touchscreen_i2c_write(ts, REG_POWERON, 0);
 
-	/* On/off only, see above. The DRM core switches it with the panel. */
-	ts->backlight = devm_backlight_device_register(dev, dev_name(dev), dev, ts,
-						       &rpi_touchscreen_bl_ops,
-						       &props);
-	if (IS_ERR(ts->backlight))
-		return dev_err_probe(dev, PTR_ERR(ts->backlight),
-				     "failed to register backlight\n");
-	ts->base.backlight = ts->backlight;
-
 	/* Look up the DSI host.  It needs to probe before we do. */
 	endpoint = of_graph_get_endpoint_by_regs(dev->of_node, 0, -1);
 	if (!endpoint)
@@ -457,6 +459,21 @@ static int rpi_touchscreen_probe(struct i2c_client *i2c)
 		goto error;
 
 	of_node_put(endpoint);
+
+	/*
+	 * On/off only, see above. The DRM core switches it with the panel.
+	 * Registered after the DSI host lookup, so a deferred probe does not
+	 * create and remove the device.
+	 */
+	ts->backlight = devm_backlight_device_register(dev, dev_name(dev), dev, ts,
+						       &rpi_touchscreen_bl_ops,
+						       &props);
+	if (IS_ERR(ts->backlight)) {
+		of_node_put(info.node);
+		return dev_err_probe(dev, PTR_ERR(ts->backlight),
+				     "failed to register backlight\n");
+	}
+	ts->base.backlight = ts->backlight;
 
 	ts->dsi = mipi_dsi_device_register_full(host, &info);
 	if (IS_ERR(ts->dsi)) {
@@ -541,5 +558,6 @@ static void __exit rpi_touchscreen_exit(void)
 module_exit(rpi_touchscreen_exit);
 
 MODULE_AUTHOR("Eric Anholt <eric@anholt.net>");
-MODULE_DESCRIPTION("Raspberry Pi 7-inch touchscreen driver");
+MODULE_DESCRIPTION("Raspberry Pi 7-inch touchscreen driver (Fysetc 5-inch variant)");
+MODULE_VERSION(FYSETC_VERSION);
 MODULE_LICENSE("GPL v2");

@@ -214,6 +214,50 @@ static int track(struct tracker *t, const struct cfg *c, const struct ft_point *
 	return 1;
 }
 
+/*
+ * Events of one report are collected and written with a single write() at
+ * SYN_REPORT. The largest report is 5 slots x 4 events + BTN_TOUCH, ABS_X,
+ * ABS_Y and SYN_REPORT = 24 events.
+ */
+#define UI_BATCH 32
+
+struct ui_out {
+	int fd, n;
+	struct input_event ev[UI_BATCH];
+};
+
+static void emit_uinput(void *ctx, int type, int code, int val) {
+	struct ui_out *o = ctx;
+	struct input_event *ev = &o->ev[o->n++];
+	memset(ev, 0, sizeof(*ev));
+	ev->type = type; ev->code = code; ev->value = val;
+	if (o->n < UI_BATCH && !(type == EV_SYN && code == SYN_REPORT)) return;
+	size_t len = (size_t)o->n * sizeof(*ev);
+	o->n = 0;
+	if (write(o->fd, o->ev, len) != (ssize_t)len) { /* ignore */ }
+}
+
+static void timespec_add_ns(struct timespec *t, long ns) {
+	t->tv_nsec += ns;
+	while (t->tv_nsec >= 1000000000L) { t->tv_nsec -= 1000000000L; t->tv_sec++; }
+}
+
+/*
+ * Advance the poll deadline by one period. If it has already passed (a slow
+ * or timed-out I2C transfer), restart from now: missed polls are skipped, not
+ * made up for in a burst the panel MCU would answer with NACKs.
+ */
+static void next_deadline(struct timespec *next, long period) {
+	struct timespec now;
+	timespec_add_ns(next, period);
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	if (now.tv_sec > next->tv_sec ||
+	    (now.tv_sec == next->tv_sec && now.tv_nsec >= next->tv_nsec)) {
+		*next = now;
+		timespec_add_ns(next, period);
+	}
+}
+
 #ifndef FT5406_NO_MAIN
 
 static int ft_addr = 0x38;
@@ -312,17 +356,6 @@ static int uinput_open(int xmax, int ymax, int res) {
 	return fd;
 }
 
-static void emit_uinput(void *ctx, int type, int code, int val) {
-	struct input_event ev; memset(&ev, 0, sizeof(ev));
-	ev.type = type; ev.code = code; ev.value = val;
-	if (write(*(int *)ctx, &ev, sizeof(ev)) != sizeof(ev)) { /* ignore */ }
-}
-
-static void timespec_add_ns(struct timespec *t, long ns) {
-	t->tv_nsec += ns;
-	while (t->tv_nsec >= 1000000000L) { t->tv_nsec -= 1000000000L; t->tv_sec++; }
-}
-
 int main(int argc, char **argv) {
 	const char *bus = "/dev/i2c-2";
 	struct cfg c = { .out_w = 800, .out_h = 480, .debounce = 2 };
@@ -374,8 +407,8 @@ int main(int argc, char **argv) {
 
 	int xmax = (c.swap_xy ? c.out_h : c.out_w) - 1;
 	int ymax = (c.swap_xy ? c.out_w : c.out_h) - 1;
-	int ui = uinput_open(xmax, ymax, res);
-	if (ui < 0) { close(i2c); return 1; }
+	struct ui_out ui = { .fd = uinput_open(xmax, ymax, res) };
+	if (ui.fd < 0) { close(i2c); return 1; }
 
 	struct sigaction sa; memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = on_signal;
@@ -394,7 +427,7 @@ int main(int argc, char **argv) {
 	while (!stop) {
 		int n = read_frame(i2c, &td, rec);
 		if (n == -1) {
-			/* the panel MCU dislikes very frequent polling -> EREMOTEIO(-6); retry */
+			/* the panel MCU NACKs reads that follow each other too closely; retry */
 			n_ioerr++;
 			if ((n_ioerr & (n_ioerr - 1)) == 0)             /* log 1, 2, 4, 8, ... */
 				fprintf(stderr, "i2c read errors so far: %lu (last: %s)\n", n_ioerr, strerror(errno));
@@ -419,16 +452,13 @@ int main(int argc, char **argv) {
 			track(&t, &c, pts, 0, emit_uinput, &ui);
 		}
 
-		timespec_add_ns(&next, period);
-		struct timespec now;
-		clock_gettime(CLOCK_MONOTONIC, &now);
-		if (now.tv_sec > next.tv_sec + 1) next = now;   /* resync after a stall */
+		next_deadline(&next, period);
 		clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL);
 	}
 
 	track(&t, &c, pts, 0, emit_uinput, &ui);
-	ioctl(ui, UI_DEV_DESTROY);
-	close(ui);
+	ioctl(ui.fd, UI_DEV_DESTROY);
+	close(ui.fd);
 	close(i2c);
 	return 0;
 }
