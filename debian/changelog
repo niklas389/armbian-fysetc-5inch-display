@@ -1,4 +1,4 @@
-fysetc-5inch-dsi (1.6.0~rc1) unstable; urgency=medium
+fysetc-5inch-dsi (1.6.0) unstable; urgency=medium
 
   * Panel driver: software dimming. The panel MCU only switches the
     backlight, so for a brightness of 1 to 99 (percent) a kernel thread
