@@ -1,0 +1,86 @@
+name: apt-repo
+
+# Rebuilds the APT repository from the .deb files of all published releases
+# and deploys it to GitHub Pages. Runs after build-deb has finished for a
+# v* tag (it attaches the .deb to the release), or by hand.
+#
+# It is started through workflow_run and not by the tag itself, because the
+# github-pages environment only accepts deployments from the default branch.
+#
+# Needs: secret APT_SIGNING_KEY (armored private key, no passphrase) and
+# Settings > Pages > Source: GitHub Actions. See README, "Releasing".
+
+on:
+  workflow_run:
+    workflows: [build-deb]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/configure-pages@v6
+        id: pages
+
+      - name: Import signing key
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "::error::secret APT_SIGNING_KEY is not set (see README, Releasing)"
+            exit 1
+          fi
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+
+      - name: Collect released packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir debs
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .assets[]
+                  | select(.name | test("^fysetc-5inch-dsi_[0-9][0-9a-z.+~]*_arm64\\.deb$"))
+                  | .browser_download_url' > urls
+          while read -r url; do
+            curl -fsSL --retry 3 --output-dir debs -O "$url"
+          done < urls
+          ls -l debs
+
+      - name: Build repository
+        env:
+          BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils
+          tools/make-apt-repo.sh debs _site "$BASE_URL"
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - uses: actions/deploy-pages@v5
+        id: deploy

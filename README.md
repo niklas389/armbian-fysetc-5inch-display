@@ -13,15 +13,27 @@ multi-touch (package 1.3.0).
 
 ## Install
 
-1. Download `fysetc-5inch-dsi_<version>_arm64.deb` from the
-   [releases](https://github.com/niklas389/armbian-fysetc-5inch-display/releases)
-   (or the `build-deb` workflow artifacts).
-2. Install it together with the kernel headers:
+From the APT repository (updates then arrive with `apt upgrade`):
 
-   ```sh
-   sudo apt install linux-headers-current-rockchip64 ./fysetc-5inch-dsi_*_arm64.deb
-   sudo reboot
-   ```
+```sh
+sudo curl -fsSLo /usr/share/keyrings/fysetc-5inch-dsi.asc https://niklas389.github.io/armbian-fysetc-5inch-display/fysetc-5inch-dsi.asc
+sudo curl -fsSLo /etc/apt/sources.list.d/fysetc-5inch-dsi.sources https://niklas389.github.io/armbian-fysetc-5inch-display/fysetc-5inch-dsi.sources
+sudo apt update
+sudo apt install linux-headers-current-rockchip64 fysetc-5inch-dsi
+sudo reboot
+```
+
+Or a single package without updates: download `fysetc-5inch-dsi_<version>_arm64.deb`
+from the [releases](https://github.com/niklas389/armbian-fysetc-5inch-display/releases)
+and install it together with the kernel headers:
+
+```sh
+sudo apt install linux-headers-current-rockchip64 ./fysetc-5inch-dsi_*_arm64.deb
+sudo reboot
+```
+
+An update replaces the panel driver on disk; the new driver is used from the
+next boot. The touch service restarts immediately.
 
 The package:
 
@@ -51,6 +63,7 @@ DKMS module and the service.
 # Display
 cat /sys/class/drm/*DSI*/status                            # connected
 dkms status panel-raspberrypi-touchscreen-fysetc           # installed for the running kernel
+cat /sys/module/panel_raspberrypi_touchscreen/version      # package version; no such file = stock driver loaded
 sudo modetest -c 2>/dev/null | sed -n '/DSI/,/props/p'     # 800x480, htotal 861, nhsync nvsync
 
 # Touch
@@ -171,6 +184,7 @@ touch/         ft5406_touch.c                   userspace touch poller (0x38 -> 
                test_ft5406.c                    parser/tracker unit tests (make test)
                ft5406-touch.service  ft5406-touch.default  modules-load.conf
 debian/        packaging (dh + dh-dkms)
+tools/         make-apt-repo.sh                 builds the signed APT repository
 ```
 
 ### Building the package
@@ -190,7 +204,34 @@ sudo apt install build-essential crossbuild-essential-arm64 debhelper dh-dkms de
 dpkg-buildpackage -aarm64 -b -us -uc
 ```
 
-Pushing a `v*` tag attaches the `.deb` to a GitHub release.
+### Releasing
+
+1. Add the new version to `debian/changelog` and merge it to `main`.
+2. Push a tag `v<version>` on `main`. The tag must match the changelog version.
+
+The `build-deb` workflow then attaches the `.deb` to a GitHub release, and the
+`apt-repo` workflow rebuilds the APT repository from the `.deb` files of all
+published releases (drafts and pre-releases are left out) and deploys it to
+GitHub Pages. `apt-repo` can also be started by hand from the Actions tab.
+
+One-time setup of the APT repository:
+
+1. Create a signing key without passphrase, used for nothing else:
+
+   ```sh
+   export GNUPGHOME=$(mktemp -d)
+   gpg --batch --passphrase '' --quick-generate-key 'fysetc-5inch-dsi APT repository' ed25519 sign never
+   gpg --armor --export-secret-keys > apt-signing-key.asc
+   ```
+
+2. Store the content of `apt-signing-key.asc` as the repository secret
+   `APT_SIGNING_KEY` (Settings > Secrets and variables > Actions). Keep a copy
+   offline: a lost key means every installation has to fetch a new one.
+3. Settings > Pages > Source: **GitHub Actions**.
+
+Whoever can push to this repository can publish packages that installations
+run as root. The repository identifies itself with `Origin: fysetc-5inch-dsi`
+for `unattended-upgrades` patterns.
 
 ---
 

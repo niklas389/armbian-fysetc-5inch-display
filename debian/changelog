@@ -1,3 +1,16 @@
+fysetc-5inch-dsi (1.5.0) unstable; urgency=medium
+
+  * Panel driver: report the 5" panel's physical size (108 x 65 mm) instead
+    of the 7" panel's.
+  * Panel driver: carry the package version (modinfo -F version) so the
+    loaded module can be told from the stock one, log failed DSI register
+    writes, and register the backlight only once the DSI host is found.
+  * Touch poller: write each input report with one write(); skip missed
+    polls instead of catching up in a burst after a slow I2C transfer.
+  * Publish releases in a signed APT repository (GitHub Pages).
+
+ -- niklas389 <niklas389@users.noreply.github.com>  Sat, 19 Dec 2026 14:00:00 +0000
+
 fysetc-5inch-dsi (1.4.0) unstable; urgency=medium
 
   * Panel driver: register an on/off backlight device (max_brightness 1).
