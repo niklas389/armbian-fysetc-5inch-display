@@ -105,7 +105,8 @@ ignored. The same was found independently for this panel on a Raspberry Pi
 ([kkobold/fysetc-5inch-dsi-touch](https://github.com/kkobold/fysetc-5inch-dsi-touch)).
 `tools/bl-probe.c` is a diagnostic for searching further (register scan, full
 value sweep, switching test).
-The panel driver therefore exposes an on/off backlight device:
+
+The panel driver exposes an on/off backlight device:
 
 ```sh
 ls /sys/class/backlight/                           # 2-0045
