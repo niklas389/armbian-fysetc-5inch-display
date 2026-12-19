@@ -1,3 +1,17 @@
+fysetc-5inch-dsi (1.6.0~rc1) unstable; urgency=medium
+
+  * Panel driver: software dimming. The panel MCU only switches the
+    backlight, so for a brightness of 1 to 99 (percent) a kernel thread
+    switches it on and off once per period (default 5 ms). 0 is off, 100 is
+    steady on. Period and shortest phase are module parameters
+    (pwm_period_us, pwm_min_us).
+  * The backlight device is now /sys/class/backlight/fysetc-backlight with
+    a range of 0 to 100 (was 2-0045 with 0 to 1).
+  * tools/bl-probe.c: backlight diagnostic (not packaged).
+  * Release candidates (tag v1.6.0-rc1) are published as pre-releases only.
+
+ -- niklas389 <niklas389@users.noreply.github.com>  Sat, 19 Dec 2026 17:00:00 +0000
+
 fysetc-5inch-dsi (1.5.1) unstable; urgency=medium
 
   * Panel driver: retry writes to the panel MCU that it does not

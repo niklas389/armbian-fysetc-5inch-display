@@ -11,8 +11,9 @@
  *                                (default 150): first with the backlight on,
  *                                then starting from off
  *   bl-probe set REG VAL         write one register
- *   bl-probe pwm HZ PERCENT [S]  switch the backlight on/off at HZ with
- *                                PERCENT on-time for S seconds (default 10)
+ *   bl-probe pwm HZ PERCENT [S]  switch the backlight on/off at HZ (decimals
+ *                                allowed) with PERCENT on-time for S seconds
+ *                                (default 10)
  * Options before the command: -b /dev/i2c-2   -a 0x45
  *
  * Every command leaves the backlight on (REG_PWM = 0xff), also after Ctrl-C.
@@ -125,9 +126,9 @@ static int cmd_sweep(int ms)
 	return 0;
 }
 
-static int cmd_pwm(int hz, int pct, int secs)
+static int cmd_pwm(double hz, int pct, int secs)
 {
-	long long period = 1000000000LL / hz, on = period * pct / 100;
+	long long period = (long long)(1e9 / hz), on = period * pct / 100;
 	long long t = now_ns() + 10000000, end = t + secs * 1000000000LL;
 	long long late_max = 0, dur_max = 0, dur_sum = 0;
 	long n = 0, failed = 0;
@@ -136,7 +137,7 @@ static int cmd_pwm(int hz, int pct, int secs)
 	if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0)
 		fprintf(stderr, "no realtime priority (%s): timing will be worse\n", strerror(errno));
 	mlockall(MCL_CURRENT | MCL_FUTURE);
-	printf("%d Hz, %d %% on, %d s ...\n", hz, pct, secs);
+	printf("%.2f Hz (period %lld us), %d %% on, %d s ...\n", hz, period / 1000, pct, secs);
 
 	while (t < end && !stop) {
 		for (int edge = 0; edge < 2; edge++) {
@@ -191,7 +192,8 @@ int main(int argc, char **argv)
 		printf("0x%02x = 0x%02x: %s\n", reg, val, rc ? strerror(-rc) : "ok");
 		return rc ? 1 : 0;
 	} else if (!strcmp(argv[0], "pwm") && (argc == 3 || argc == 4)) {
-		int hz = atoi(argv[1]), pct = atoi(argv[2]), secs = argc == 4 ? atoi(argv[3]) : 10;
+		double hz = atof(argv[1]);
+		int pct = atoi(argv[2]), secs = argc == 4 ? atoi(argv[3]) : 10;
 		if (hz < 20 || hz > 1000 || pct < 1 || pct > 99 || secs < 1 || secs > 600) goto usage;
 		rc = cmd_pwm(hz, pct, secs);
 	} else {
