@@ -3,8 +3,6 @@ fysetc-5inch-dsi (1.5.1) unstable; urgency=medium
   * Panel driver: retry writes to the panel MCU that it does not
     acknowledge (power, orientation, backlight), up to 10 times. A lost
     backlight write no longer leaves the screen dark after a wake.
-  * README: brightness level is set with the potentiometer on the back of
-    the display.
   * Release only the main package, without the debug symbol package.
 
  -- niklas389 <niklas389@users.noreply.github.com>  Sat, 19 Dec 2026 15:00:00 +0000
