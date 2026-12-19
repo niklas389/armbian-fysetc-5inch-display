@@ -97,9 +97,15 @@ The printed coordinates are the panel's raw values, before `-s`/`-X`/`-Y`.
 
 ### Backlight
 
-The panel's MCU only switches the backlight: brightness levels are not
-supported by the hardware (`REG_PWM` `0x00` is off, `0xff` is on, other values
-are ignored). The panel driver therefore exposes an on/off backlight device:
+The brightness level is set in hardware, with the potentiometer on the back of
+the display (see the
+[FYSETC wiki](https://wiki.fysetc.com/docs/Raspberry-Pi-5-DSI-Touch-Screen-MIPI-LCD-V1-1)).
+
+Software can only switch the backlight: the panel's MCU acts on `REG_PWM`
+`0x00` (off) and `0xff` (on) and ignores every other value. The same was found
+independently for this panel on a Raspberry Pi
+([kkobold/fysetc-5inch-dsi-touch](https://github.com/kkobold/fysetc-5inch-dsi-touch)).
+The panel driver therefore exposes an on/off backlight device:
 
 ```sh
 ls /sys/class/backlight/                           # 2-0045

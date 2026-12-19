@@ -236,14 +236,31 @@ static int rpi_touchscreen_i2c_read(struct rpi_touchscreen *ts, u8 reg)
 	return i2c_smbus_read_byte_data(ts->i2c, reg);
 }
 
-static void rpi_touchscreen_i2c_write(struct rpi_touchscreen *ts,
-				      u8 reg, u8 val)
-{
-	int ret;
+/*
+ * The panel MCU does not acknowledge every write, in particular one that
+ * closely follows another access (the touch poller reads the same MCU at
+ * 0x38). A lost backlight or power write leaves the screen dark, so writes
+ * are retried, as the kernel's rpi-panel-attiny-regulator driver does.
+ */
+#define RPI_I2C_WRITE_TRIES 10
 
-	ret = i2c_smbus_write_byte_data(ts->i2c, reg, val);
+static int rpi_touchscreen_i2c_write(struct rpi_touchscreen *ts,
+				     u8 reg, u8 val)
+{
+	int ret, i;
+
+	for (i = 0; i < RPI_I2C_WRITE_TRIES; i++) {
+		ret = i2c_smbus_write_byte_data(ts->i2c, reg, val);
+		/* A timeout means a hung bus: retrying only blocks longer. */
+		if (!ret || ret == -ETIMEDOUT)
+			break;
+		usleep_range(1000, 2000);
+	}
 	if (ret)
-		dev_err(&ts->i2c->dev, "I2C write failed: %d\n", ret);
+		dev_err(&ts->i2c->dev, "I2C write 0x%02x to 0x%02x failed: %d\n",
+			val, reg, ret);
+
+	return ret;
 }
 
 static int rpi_touchscreen_write(struct rpi_touchscreen *ts, u16 reg, u32 val)
@@ -375,7 +392,7 @@ static int rpi_touchscreen_bl_update_status(struct backlight_device *bl)
 {
 	struct rpi_touchscreen *ts = bl_get_data(bl);
 
-	return i2c_smbus_write_byte_data(ts->i2c, REG_PWM,
+	return rpi_touchscreen_i2c_write(ts, REG_PWM,
 					 backlight_get_brightness(bl) ? 0xff : 0);
 }
 

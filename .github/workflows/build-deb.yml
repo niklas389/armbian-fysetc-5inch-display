@@ -36,7 +36,7 @@ jobs:
 
       - name: Build arm64 package
         env:
-          DEB_BUILD_OPTIONS: crossbuildcanrunhostbinaries
+          DEB_BUILD_OPTIONS: crossbuildcanrunhostbinaries noautodbgsym
         run: |
           dpkg-buildpackage -aarm64 -b -us -uc
           mkdir -p out && mv ../*.deb out/
